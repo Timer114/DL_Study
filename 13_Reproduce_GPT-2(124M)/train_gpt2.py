@@ -1,3 +1,4 @@
+import datetime
 import math
 from dataclasses import dataclass
 import time
@@ -40,10 +41,18 @@ class CasualSelfAttention(nn.Module):
         q = q.view(B,T,self.n_head, C // self.n_head).transpose(1,2)
         v = v.view(B,T,self.n_head, C // self.n_head).transpose(1,2)
 
-        att = (q@k.transpose(-2,-1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        y = att @ v
+        # att = (q@k.transpose(-2,-1)) * (1.0 / math.sqrt(k.size(-1)))
+        # att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+        # att = F.softmax(att, dim=-1)
+        # y = att @ v
+
+
+        # FlashAttention 27%性能提升
+        y = F.scaled_dot_product_attention(q,k,v, is_causal=True)
+
+
+
+
         y = y.transpose(1,2).contiguous().view(B,T,C)
 
         y = self.c_proj(y)
@@ -184,9 +193,9 @@ class GPT(nn.Module):
 
 
 
-def predict(start_tokens):
+def predict(start_tokens, model_path,num_return_sequences, max_length):
     # model = GPT(GPTConfig)
-    model = torch.load("./gpt2.pth", map_location="cuda", weights_only=False)
+    model = torch.load(model_path, map_location="cuda", weights_only=False)
 
     enc = tiktoken.get_encoding("gpt2")
     # tokens = enc.encode("Hello, I'm a language model,")
@@ -217,18 +226,21 @@ def predict(start_tokens):
 
 
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self,train_file, B, T):
+        self.train_file = train_file
         self.B = B
         self.T = T
 
-        with open('input.txt', "r") as f:
+        with open(train_file, "r", encoding="utf-8") as f:
             text = f.read()
 
+        # enc = tiktoken.get_encoding("gpt2")
         enc = tiktoken.get_encoding("gpt2")
         tokens = enc.encode(text)
         self.tokens = torch.tensor(tokens)
 
         print(f"loader {len(self.tokens)} tokens")
+        print(f"the sorted token numbers: {len(set(tokens))}")
         print(f"1 epoch = {len(self.tokens) // (B*T)} batches")
         self.max_steps = len(self.tokens) // (B*T)
         self.current_position = 0
@@ -263,7 +275,10 @@ class DataLoaderLite:
 def train(model, data,epochs, lr, device):
     model.to(device)
     model = torch.compile(model)
-    optimizer = torch.optim.AdamW(params=model.parameters(), lr=lr)
+    optimizer = torch.optim.AdamW(params=model.parameters(), lr=lr, betas=(0.9, 0.95), eps=1e-8)
+
+    now = datetime.datetime.now()
+    formatted_time = now.strftime("%Y-%m-%d-%H-%M")
     for i in range(epochs):
         # x,y = data.next_batch()
         try:
@@ -275,18 +290,21 @@ def train(model, data,epochs, lr, device):
                 with torch.autocast(device_type=device, dtype=torch.bfloat16):
                     logits, loss = model(x, y)
                 loss.backward()
+
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
 
                 torch.cuda.synchronize()
                 t1 = time.time()
                 dt = (t1-t0) * 1000
                 tokens_per_sec = (data.B * data.T) / (t1-t0)
-                print(f"epoch{i+1}, step{step+1}, loss: {loss.item()}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
+                print(f"epoch{i+1}, step{step+1:4d}, loss: {loss.item():.6f} | norm: {norm:.4f}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
         except KeyboardInterrupt:
             print("\n[中断],正在保存")
-            torch.save(model, "./gpt2.pth")
+            torch.save(model, f"./model/gpt2-{formatted_time}.pth")
             print("已保存,退出")
-    torch.save(model, "./gpt2.pth")
+            return
+    torch.save(model, f"./model/gpt2-{formatted_time}.pth")
 
 if __name__ == "__main__":
 
@@ -303,20 +321,20 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         torch.cuda.manual_seed(1337)
 
-
-    model = GPT(GPTConfig())
-    epochs = 32
-    lr = 3e-4
-    data = DataLoaderLite(16,32)
-
     torch.set_float32_matmul_precision('high')
 
-
+    # model = GPT(GPTConfig(vocab_size=50304))
+    # # model = GPT(GPTConfig(vocab_size=200019))
+    # epochs = 5
+    # lr = 3e-4
+    # data = DataLoaderLite("input.txt",16,512)
+    #
     # train(model,data, epochs, lr, device)
 
     num_return_sequences = 5
     max_length = 30
-    predict("but")
+    predict("I say unto you,", model_path ="model/gpt2-2026-09-21-22-12.pth", num_return_sequences=num_return_sequences, max_length=max_length)
+
 
 
 
